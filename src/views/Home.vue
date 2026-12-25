@@ -60,7 +60,7 @@
           </template>
           <div class="card-content">
             <el-icon class="tool-icon"><Files /></el-icon>
-            <p class="card-description">按 A 列销售经理把数据拆分成多个工作表，保留原表与格式。</p>
+            <p class="card-description">按 A 列销售经理拆成多个工作表，或拆成多个工作簿打包下载，保留格式。</p>
             <el-button type="primary" @click="$router.push('/excel-split-by-manager')">使用工具</el-button>
           </div>
         </el-card>
