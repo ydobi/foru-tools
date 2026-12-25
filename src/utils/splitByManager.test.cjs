@@ -19,7 +19,8 @@ new Function('module', 'exports', 'require', '__filename', '__dirname', code)(
   srcPath,
   __dirname
 )
-const { splitByManager, sanitizeSheetName, sanitizeTableName } = mod.exports
+const JSZip = require('jszip')
+const { splitByManager, splitByManagerToWorkbooks, sanitizeSheetName, sanitizeTableName, sanitizeFileName } = mod.exports
 
 function tableModel(ws) {
   const tables = typeof ws.getTables === 'function' ? ws.getTables() : Object.values(ws.tables || {})
@@ -172,6 +173,101 @@ async function run() {
   assert.equal(b2.ref, 'C2:C4')
   assert.equal(z2.getCell('B3').value, 'C医院')
   assert.equal(z2.getCell('D2').formula, 'C2*2')
+
+  assert.equal(sanitizeFileName('张三/李四:A', new Set()), '张三_李四_A')
+  const usedFiles = new Set()
+  assert.equal(sanitizeFileName('a/b', usedFiles), 'a_b')
+  assert.equal(sanitizeFileName('a_b', usedFiles), 'a_b(2)')
+  assert.equal(sanitizeFileName('  ', new Set()), '空白')
+
+  const srcWb2 = await buildSource()
+  splitByManager(ExcelJS, srcWb2)
+  const srcWb3 = await buildSource()
+  const { groups: wbGroups, files } = splitByManagerToWorkbooks(ExcelJS, srcWb3)
+  assert.deepEqual(wbGroups.map((g) => g.name), ['张三', '李四'])
+  assert.equal(files.length, 2)
+  assert.equal(files[0].fileName, '张三.xlsx')
+  assert.equal(files[1].fileName, '李四.xlsx')
+  assert.equal(srcWb3.worksheets.length, 1, '按工作簿拆分不应改写原工作簿')
+
+  for (const file of files) {
+    assert.equal(file.workbook.worksheets.length, 1)
+    const sheetFromMulti = srcWb2.worksheets.find((w) => w.name === file.sheetName)
+    assert.ok(sheetFromMulti, `多工作表结果应有 ${file.sheetName}`)
+    const ws = file.workbook.worksheets[0]
+    assert.equal(ws.name, file.sheetName)
+    assert.equal(ws.columnCount, sheetFromMulti.columnCount)
+    assert.equal(ws.getColumn(1).width, sheetFromMulti.getColumn(1).width)
+    assert.equal(ws.views[0].state, 'frozen')
+    assert.equal(ws.views[0].ySplit, 1)
+
+    const last = Math.max(ws.actualRowCount, sheetFromMulti.actualRowCount)
+    for (let r = 1; r <= last; r++) {
+      for (let c = 1; c <= ws.columnCount; c++) {
+        const a = ws.getRow(r).getCell(c)
+        const b = sheetFromMulti.getRow(r).getCell(c)
+        assert.equal(a.value && a.value.formula ? a.value.formula : a.value, b.value && b.value.formula ? b.value.formula : b.value, `${file.sheetName} ${a.address}`)
+      }
+    }
+
+    const tFile = tableModel(ws)
+    const tSheet = tableModel(sheetFromMulti)
+    assert.ok(tFile, `${file.sheetName} 工作簿应有 Table`)
+    assert.equal(tFile.style.theme, tSheet.style.theme)
+    assert.equal(tFile.style.showRowStripes, true)
+    assert.equal(tFile.tableRef, tSheet.tableRef)
+
+    const barFile = dataBar(ws)
+    const barSheet = dataBar(sheetFromMulti)
+    assert.ok(barFile, `${file.sheetName} 工作簿应有数据条`)
+    assert.equal(barFile.ref, barSheet.ref)
+    assert.equal(barFile.rule.color && barFile.rule.color.argb, barSheet.rule.color && barSheet.rule.color.argb)
+  }
+
+  const zip = new JSZip()
+  for (const file of files) {
+    zip.file(file.fileName, await file.workbook.xlsx.writeBuffer())
+  }
+  const zipBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' })
+  const unpacked = await JSZip.loadAsync(zipBuf)
+  assert.ok(unpacked.file('张三.xlsx'), '压缩包应含 张三.xlsx')
+  assert.ok(unpacked.file('李四.xlsx'), '压缩包应含 李四.xlsx')
+  assert.equal(Object.keys(unpacked.files).filter((n) => !unpacked.files[n].dir).length, 2)
+
+  const zhangBuf = await unpacked.file('张三.xlsx').async('nodebuffer')
+  const zhangLoaded = new ExcelJS.Workbook()
+  await zhangLoaded.xlsx.load(zhangBuf)
+  assert.equal(zhangLoaded.worksheets.length, 1)
+  const zhangWs = zhangLoaded.worksheets[0]
+  assert.equal(zhangWs.name, '张三')
+  assert.equal(zhangWs.getCell('A2').value, '张三')
+  assert.equal(zhangWs.getCell('A3').value, '张三')
+  assert.equal(zhangWs.getCell('A4').value, '张三')
+  assert.equal(zhangWs.getCell('B3').value, 'C医院')
+  assert.notEqual(zhangWs.getCell('A2').value, '李四')
+  const zt2 = tableModel(zhangWs)
+  assert.ok(zt2)
+  assert.equal(zt2.style.showRowStripes, true)
+  assert.equal(zt2.tableRef, 'A1:D4')
+  const zb2 = dataBar(zhangWs)
+  assert.ok(zb2)
+  assert.equal(zb2.ref, 'C2:C4')
+  assert.equal(zhangWs.getCell('D2').formula, 'C2*2')
+
+  const liBuf = await unpacked.file('李四.xlsx').async('nodebuffer')
+  const liLoaded = new ExcelJS.Workbook()
+  await liLoaded.xlsx.load(liBuf)
+  assert.equal(liLoaded.worksheets[0].getCell('A2').value, '李四')
+  assert.equal(liLoaded.worksheets[0].getCell('A3').value, '李四')
+  assert.equal(tableModel(liLoaded.worksheets[0]).tableRef, 'A1:D3')
+  assert.equal(dataBar(liLoaded.worksheets[0]).ref, 'C2:C3')
+
+  const outDir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'split-by-manager-'))
+  const zipPath = path.join(outDir, '样例_按销售经理拆分工作簿.zip')
+  fs.writeFileSync(zipPath, zipBuf)
+  const sheetPath = path.join(outDir, '样例_按销售经理拆分.xlsx')
+  fs.writeFileSync(sheetPath, Buffer.from(await srcWb2.xlsx.writeBuffer()))
+  console.log('wrote artifacts', zipPath, sheetPath)
 
   console.log('splitByManager tests passed')
 }

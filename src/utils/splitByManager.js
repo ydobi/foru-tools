@@ -1,11 +1,24 @@
 // 按 A 列（销售经理）拆分工作表：保留原表，再按首次出现顺序为每位经理生成一个 sheet
 const INVALID = /[\\/?*[\]:]/g
+const INVALID_FILE = /[<>:"/\\|?*\u0000-\u001f]/g
 
 export function sanitizeSheetName(name, used) {
   let base = String(name).replace(INVALID, '_').replace(/^'+|'+$/g, '').trim() || '空白'
   base = base.slice(0, 31)
   let n = base, i = 2
   while (used.has(n.toLowerCase())) { const s = `(${i++})`; n = base.slice(0, 31 - s.length) + s }
+  used.add(n.toLowerCase())
+  return n
+}
+
+export function sanitizeFileName(name, used) {
+  let base = String(name).replace(INVALID_FILE, '_').replace(/[. ]+$/g, '').trim() || '空白'
+  base = base.slice(0, 150)
+  let n = base, i = 2
+  while (used.has(n.toLowerCase())) {
+    const s = `(${i++})`
+    n = base.slice(0, 150 - s.length) + s
+  }
   used.add(n.toLowerCase())
   return n
 }
@@ -338,18 +351,13 @@ function copyConditionalFormats(src, ws, srcToDst) {
   }
 }
 
-/**
- * @param ExcelJS  exceljs 模块
- * @param wb       已加载的 Workbook
- * @param opts     { headerRows=1, keyCol=1, blankName='未填写' }
- * @returns { workbook, groups: [{name, sheetName, count}] }
- */
-export function splitByManager(ExcelJS, wb, opts = {}) {
-  const { headerRows = 1, keyCol = 1, blankName = '未填写' } = opts
+function findSourceSheet(wb) {
   const src = wb.worksheets.find(w => w.state !== 'hidden' && w.actualRowCount > 0) || wb.worksheets[0]
   if (!src) throw new Error('文件中没有工作表')
+  return src
+}
 
-  // 按首次出现顺序分组
+function collectGroups(src, { headerRows, keyCol, blankName }) {
   const groups = new Map()
   const last = src.actualRowCount ? src.rowCount : 0
   for (let r = headerRows + 1; r <= last; r++) {
@@ -360,45 +368,97 @@ export function splitByManager(ExcelJS, wb, opts = {}) {
     groups.get(key).push(r)
   }
   if (!groups.size) throw new Error('没有找到数据行')
+  return groups
+}
 
-  const used = new Set(wb.worksheets.map(w => w.name.toLowerCase()))
+function addManagerWorksheet(wb, src, { name, rows, headerRows, colCount, usedSheetNames, usedTableNames }) {
+  const sheetName = sanitizeSheetName(name, usedSheetNames)
+  const ws = wb.addWorksheet(sheetName, {
+    views: [{ state: 'frozen', xSplit: 0, ySplit: headerRows, topLeftCell: `A${headerRows + 1}` }]
+  })
+  for (let c = 1; c <= colCount; c++) {
+    const sc = src.getColumn(c), dc = ws.getColumn(c)
+    if (sc.width) dc.width = sc.width
+    if (sc.hidden) dc.hidden = true
+  }
+  const copyRow = (sr, dr) => {
+    const s = src.getRow(sr), d = ws.getRow(dr)
+    if (s.height) d.height = s.height
+    for (let c = 1; c <= colCount; c++) copyCell(s.getCell(c), d.getCell(c), dr - sr)
+  }
+  const srcToDst = new Map()
+  for (let h = 1; h <= headerRows; h++) {
+    copyRow(h, h)
+    srcToDst.set(h, h)
+  }
+  rows.forEach((sr, i) => {
+    const dr = headerRows + 1 + i
+    copyRow(sr, dr)
+    srcToDst.set(sr, dr)
+  })
+  recreateTables(src, ws, { srcToDst, usedTableNames, sheetName })
+  copyConditionalFormats(src, ws, srcToDst)
+  // 表头合并单元格（放在重建 Table 之后，避免合并区域导致 addTable 失败）
+  for (const m of (src.model.merges || [])) {
+    const mm = /^[A-Z]+(\d+):[A-Z]+(\d+)$/.exec(m)
+    if (mm && Number(mm[2]) <= headerRows) { try { ws.mergeCells(m) } catch (e) { /* ignore */ } }
+  }
+  return { name, sheetName, count: rows.length }
+}
+
+function enableCalcOnLoad(wb) {
+  wb.calcProperties = { ...(wb.calcProperties || {}), fullCalcOnLoad: true }
+}
+
+/**
+ * @param ExcelJS  exceljs 模块
+ * @param wb       已加载的 Workbook
+ * @param opts     { headerRows=1, keyCol=1, blankName='未填写' }
+ * @returns { workbook, groups: [{name, sheetName, count}] }
+ */
+export function splitByManager(ExcelJS, wb, opts = {}) {
+  const { headerRows = 1, keyCol = 1, blankName = '未填写' } = opts
+  const src = findSourceSheet(wb)
+  const groups = collectGroups(src, { headerRows, keyCol, blankName })
+  const usedSheetNames = new Set(wb.worksheets.map(w => w.name.toLowerCase()))
   const usedTableNames = collectTableNames(wb)
   const colCount = src.columnCount
   const result = []
   for (const [name, rows] of groups) {
-    const sheetName = sanitizeSheetName(name, used)
-    const ws = wb.addWorksheet(sheetName, {
-      views: [{ state: 'frozen', xSplit: 0, ySplit: headerRows, topLeftCell: `A${headerRows + 1}` }]
-    })
-    for (let c = 1; c <= colCount; c++) {
-      const sc = src.getColumn(c), dc = ws.getColumn(c)
-      if (sc.width) dc.width = sc.width
-      if (sc.hidden) dc.hidden = true
-    }
-    const copyRow = (sr, dr) => {
-      const s = src.getRow(sr), d = ws.getRow(dr)
-      if (s.height) d.height = s.height
-      for (let c = 1; c <= colCount; c++) copyCell(s.getCell(c), d.getCell(c), dr - sr)
-    }
-    const srcToDst = new Map()
-    for (let h = 1; h <= headerRows; h++) {
-      copyRow(h, h)
-      srcToDst.set(h, h)
-    }
-    rows.forEach((sr, i) => {
-      const dr = headerRows + 1 + i
-      copyRow(sr, dr)
-      srcToDst.set(sr, dr)
-    })
-    recreateTables(src, ws, { srcToDst, usedTableNames, sheetName })
-    copyConditionalFormats(src, ws, srcToDst)
-    // 表头合并单元格（放在重建 Table 之后，避免合并区域导致 addTable 失败）
-    for (const m of (src.model.merges || [])) {
-      const mm = /^[A-Z]+(\d+):[A-Z]+(\d+)$/.exec(m)
-      if (mm && Number(mm[2]) <= headerRows) { try { ws.mergeCells(m) } catch (e) { /* ignore */ } }
-    }
-    result.push({ name, sheetName, count: rows.length })
+    result.push(addManagerWorksheet(wb, src, {
+      name, rows, headerRows, colCount, usedSheetNames, usedTableNames,
+    }))
   }
-  wb.calcProperties = { ...(wb.calcProperties || {}), fullCalcOnLoad: true }
+  enableCalcOnLoad(wb)
   return { workbook: wb, groups: result }
+}
+
+/**
+ * 按销售经理拆成多个独立工作簿（每个经理一个 .xlsx，不含原表）。
+ * 每个工作簿里那一张表的内容/格式与 splitByManager 对应工作表一致。
+ * @returns { groups: [{name, sheetName, fileName, count}], files: [{...group, workbook}] }
+ */
+export function splitByManagerToWorkbooks(ExcelJS, wb, opts = {}) {
+  const { headerRows = 1, keyCol = 1, blankName = '未填写' } = opts
+  const src = findSourceSheet(wb)
+  const groups = collectGroups(src, { headerRows, keyCol, blankName })
+  const colCount = src.columnCount
+  const usedFileNames = new Set()
+  const files = []
+  for (const [name, rows] of groups) {
+    const outWb = new ExcelJS.Workbook()
+    const usedSheetNames = new Set()
+    const usedTableNames = new Set()
+    const group = addManagerWorksheet(outWb, src, {
+      name, rows, headerRows, colCount, usedSheetNames, usedTableNames,
+    })
+    enableCalcOnLoad(outWb)
+    const fileName = `${sanitizeFileName(name, usedFileNames)}.xlsx`
+    const item = { ...group, fileName, workbook: outWb }
+    files.push(item)
+  }
+  return {
+    files,
+    groups: files.map(({ name, sheetName, fileName, count }) => ({ name, sheetName, fileName, count })),
+  }
 }
