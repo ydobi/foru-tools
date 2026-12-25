@@ -44,6 +44,28 @@ async function reload(wb) {
   return next
 }
 
+function accent4FromXml(xml) {
+  const m = /<a:accent4>([\s\S]*?)<\/a:accent4>/.exec(xml || '')
+  const srgb = m && /srgbClr val="([^"]+)"/.exec(m[1])
+  return srgb && srgb[1]
+}
+
+async function themeXmlFromBuffer(buf) {
+  const zip = await JSZip.loadAsync(buf)
+  const f = zip.file('xl/theme/theme1.xml')
+  return f ? f.async('string') : ''
+}
+
+async function applyAccent4Theme(wb, accent4) {
+  const xml = await themeXmlFromBuffer(await wb.xlsx.writeBuffer())
+  const patched = xml.replace(
+    /<a:accent4>\s*<a:srgbClr val="[^"]+"\s*\/>\s*<\/a:accent4>/,
+    `<a:accent4><a:srgbClr val="${accent4}"/></a:accent4>`
+  )
+  assert.notEqual(patched, xml, '应能替换 accent4')
+  wb._themes = { theme1: patched }
+}
+
 async function buildSource() {
   const wb = new ExcelJS.Workbook()
   const ws = wb.addWorksheet('源表')
@@ -261,6 +283,41 @@ async function run() {
   assert.equal(liLoaded.worksheets[0].getCell('A3').value, '李四')
   assert.equal(tableModel(liLoaded.worksheets[0]).tableRef, 'A1:D3')
   assert.equal(dataBar(liLoaded.worksheets[0]).ref, 'C2:C3')
+
+  const themeSrc = await buildSource()
+  themeSrc.worksheets[0].getCell('C2').fill = {
+    type: 'pattern',
+    pattern: 'solid',
+    fgColor: { theme: 7, tint: 0.7999816888943144 },
+  }
+  await applyAccent4Theme(themeSrc, 'FFC000')
+  assert.equal(accent4FromXml(await themeXmlFromBuffer(await themeSrc.xlsx.writeBuffer())), 'FFC000')
+
+  const themeSrcSheets = await reload(themeSrc)
+  const { groups: themeSheetGroups } = splitByManager(ExcelJS, themeSrcSheets)
+  assert.equal(themeSheetGroups.length, 2)
+  const sheetBuf = await themeSrcSheets.xlsx.writeBuffer()
+  assert.equal(accent4FromXml(await themeXmlFromBuffer(sheetBuf)), 'FFC000', '按工作表拆分应保留源主题')
+  const sheetReloaded = new ExcelJS.Workbook()
+  await sheetReloaded.xlsx.load(sheetBuf)
+  const zhangSheetFill = sheetReloaded.worksheets.find((w) => w.name === '张三').getCell('C2').fill
+  assert.equal(zhangSheetFill.fgColor.theme, 7)
+  assert.ok(Math.abs(zhangSheetFill.fgColor.tint - 0.7999816888943144) < 1e-9)
+
+  const themeSrcWb = await reload(themeSrc)
+  const { files: themedFiles } = splitByManagerToWorkbooks(ExcelJS, themeSrcWb)
+  assert.equal(themedFiles.length, 2)
+  for (const file of themedFiles) {
+    const buf = await file.workbook.xlsx.writeBuffer()
+    assert.equal(accent4FromXml(await themeXmlFromBuffer(buf)), 'FFC000', `${file.fileName} 应使用源主题 accent4`)
+    const loaded = new ExcelJS.Workbook()
+    await loaded.xlsx.load(buf)
+    const fill = loaded.worksheets[0].getCell('C2').fill
+    if (file.name === '张三') {
+      assert.equal(fill.fgColor.theme, 7)
+      assert.ok(Math.abs(fill.fgColor.tint - 0.7999816888943144) < 1e-9)
+    }
+  }
 
   const outDir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'split-by-manager-'))
   const zipPath = path.join(outDir, '样例_按销售经理拆分工作簿.zip')

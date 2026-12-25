@@ -410,6 +410,14 @@ function enableCalcOnLoad(wb) {
   wb.calcProperties = { ...(wb.calcProperties || {}), fullCalcOnLoad: true }
 }
 
+// ExcelJS 把 theme XML 放在内部 _themes；新建工作簿不带源主题时，
+// theme 索引色（填充/字体/边框/条件格式）会按默认主题解析，浅黄会变成浅紫。
+function copyWorkbookTheme(srcWb, destWb) {
+  const themes = srcWb && srcWb.model && srcWb.model.themes
+  if (!themes || typeof themes !== 'object' || !Object.keys(themes).length) return
+  destWb._themes = cloneVal(themes)
+}
+
 /**
  * @param ExcelJS  exceljs 模块
  * @param wb       已加载的 Workbook
@@ -447,6 +455,7 @@ export function splitByManagerToWorkbooks(ExcelJS, wb, opts = {}) {
   const files = []
   for (const [name, rows] of groups) {
     const outWb = new ExcelJS.Workbook()
+    copyWorkbookTheme(wb, outWb)
     const usedSheetNames = new Set()
     const usedTableNames = new Set()
     const group = addManagerWorksheet(outWb, src, {
